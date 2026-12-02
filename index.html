@@ -569,7 +569,7 @@ html[dir="ltr"] .catalog-search-result{text-align:left}
   <small id="supabaseLoginMessage">سجّل الدخول بحساب المدير الذي أنشأته في Supabase.</small>
  </form>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script async src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 const defaultSystems=[["engine","المكينة","المحرك وملحقاته"],["exhaust","نظام العادم","مجمع العادم والتيربو"],["cooling","نظام التبريد","الرديتر والمراوح ومضخة الماء"],["lubrication","نظام التشحيم","مضخة الزيت والفلاتر"],["frame","الإطار والكبينة","الشاصي والكابينة ومكونات القيادة"],["hydraulic","النظام الهيدروليكي","المضخات والصمامات والأسطوانات"],["drive","نظام الدفع","ناقل الحركة والمحاور"],["loader","اللودر","الذراع الأمامي والدلو"],["backhoe","البوكلين","الذراع الخلفي والدلو"],["diesel","نظام الديزل","الخزان والحقن والتغذية"]];
 const defaultParts={engine:["كتلة المحرك","رأس المحرك","غطاء الصمامات","عمود المرفق","المكابس","مضخة الزيت"],exhaust:["مجمع العادم","الشاحن التوربيني","أنبوب العادم","كاتم الصوت"],cooling:["الرديتر","مروحة التبريد","مضخة الماء","ثرموستات","خراطيم التبريد"],lubrication:["مضخة الزيت","فلتر الزيت","حوض الزيت","مبرد الزيت"],frame:["الشاصي","الكابينة","الأبواب","الزجاج","المقعد"],hydraulic:["المضخة الهيدروليكية","صمام التحكم","الأسطوانات","الخراطيم","الخزان"],drive:["ناقل الحركة","عمود الإدارة","المحور الأمامي","المحور الخلفي","التروس"],loader:["ذراع اللودر الأيسر","ذراع اللودر الأيمن","أسطوانة الرفع","أسطوانة الإمالة","الدلو"],backhoe:["الذراع الرئيسي","الذراع الوسيط","أسطوانة الرفع","أسطوانة الدلو","الدلو الخلفي"],diesel:["خزان الديزل","مضخة التغذية","فلتر الوقود","مضخة الحقن","البخاخات"]};
@@ -687,23 +687,37 @@ async function supabaseAdminLogout(){
  closeAdmin();
  alert("تم تسجيل الخروج من لوحة التحكم.");
 }
-async function uploadCatalogImages(value){
- if(Array.isArray(value)){for(let i=0;i<value.length;i++)value[i]=await uploadCatalogImages(value[i]);return value;}
+async function uploadCatalogImages(value, limiter){
+ if(!limiter)limiter={active:0,queue:[],limit:3};
+ if(Array.isArray(value)){
+  await Promise.all(value.map(async(item,index)=>{value[index]=await uploadCatalogImages(item,limiter);}));
+  return value;
+ }
  if(value&&typeof value==="object"){
-  for(const key of Object.keys(value)){
-   if(typeof value[key]==="string" && value[key].startsWith("data:image/")){
-    const response=await fetch(value[key]);
-    const blob=await response.blob();
-    const ext=(blob.type.split("/")[1]||"jpg").replace("jpeg","jpg");
-    const uniqueId=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+"-"+Math.random().toString(36).slice(2));
-    const path="catalog/"+uniqueId+"."+ext;
-    const {error}=await supabaseClient.storage.from(SUPABASE_BUCKET).upload(path,blob,{contentType:blob.type,upsert:false});
-    if(error)throw error;
-    value[key]=supabaseClient.storage.from(SUPABASE_BUCKET).getPublicUrl(path).data.publicUrl;
-   }else if(value[key]&&typeof value[key]==="object"){
-    value[key]=await uploadCatalogImages(value[key]);
+  const keys=Object.keys(value);
+  await Promise.all(keys.map(async key=>{
+   const current=value[key];
+   if(typeof current==="string"&&current.startsWith("data:image/")){
+    if(limiter.active>=limiter.limit)await new Promise(resolve=>limiter.queue.push(resolve));
+    limiter.active++;
+    try{
+     const response=await fetch(current);
+     if(!response.ok)throw new Error("تعذر تجهيز الصورة للرفع: "+response.status);
+     const blob=await response.blob();
+     const ext=(blob.type.split("/")[1]||"jpg").replace("jpeg","jpg");
+     const uniqueId=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+"-"+Math.random().toString(36).slice(2));
+     const path="catalog/"+uniqueId+"."+ext;
+     const {error}=await supabaseClient.storage.from(SUPABASE_BUCKET).upload(path,blob,{contentType:blob.type,upsert:false});
+     if(error)throw error;
+     value[key]=supabaseClient.storage.from(SUPABASE_BUCKET).getPublicUrl(path).data.publicUrl;
+    }finally{
+     limiter.active--;
+     const next=limiter.queue.shift();if(next)next();
+    }
+   }else if(current&&typeof current==="object"){
+    value[key]=await uploadCatalogImages(current,limiter);
    }
-  }
+  }));
  }
  return value;
 }
@@ -714,13 +728,15 @@ async function pushCatalogToCloud(snapshot){
  supabaseSession=sessionData.session||null;
  if(!supabaseSession)return {skipped:true};
  const cloudSnapshot=JSON.parse(JSON.stringify(snapshot));
- await uploadCatalogImages(cloudSnapshot);
+ try{
+  await uploadCatalogImages(cloudSnapshot);
+ }catch(error){error.cloudSnapshot=cloudSnapshot;throw error;}
  const row={id:"main",data:cloudSnapshot,saved_at:new Date().toISOString(),updated_by:supabaseSession.user.id};
  const {error}=await supabaseClient.from(SUPABASE_TABLE).upsert(row,{onConflict:"id"});
- if(error)throw error;
+ if(error){error.cloudSnapshot=cloudSnapshot;throw error;}
  return {saved:true,snapshot:cloudSnapshot};
 }
-async function pullCatalogFromCloud(){
+async function pullCatalogFromCloud(shouldApply=()=>true){
  if(!initSupabase())return false;
  const {data:sessionData,error:sessionError}=await supabaseClient.auth.getSession();
  if(sessionError)throw sessionError;
@@ -728,6 +744,7 @@ async function pullCatalogFromCloud(){
  const {data,error}=await supabaseClient.from(SUPABASE_TABLE).select("data").eq("id","main").maybeSingle();
  if(error)throw error;
  if(data?.data){
+  if(!shouldApply())return true;
   const payload=data.data;
   if(payload.models && payload.models["3CX"]){
    modelCatalogs["3CX"]=normalizeData(payload.models["3CX"]);
@@ -799,26 +816,42 @@ function activateModelCatalog(m){
  modelCatalogs[m]=d;systems=JSON.parse(JSON.stringify(d.systems));parts=JSON.parse(JSON.stringify(d.parts));
  active=systems[0]?.[0]||"";expandedSystemId=active;adminSystemId=active;currentView="home";currentComponentIndex=-1;currentSubpartIndex=-1;
 }
+function applyCloudSnapshotToMemory(snapshot){
+ if(!snapshot?.models)return;
+ for(const key of ["3CX","3DX"]){
+  if(snapshot.models[key])modelCatalogs[key]=JSON.parse(JSON.stringify(snapshot.models[key]));
+ }
+ const activeCatalog=modelCatalogs[model];
+ if(activeCatalog){
+  systems=JSON.parse(JSON.stringify(activeCatalog.systems));
+  parts=JSON.parse(JSON.stringify(activeCatalog.parts));
+  modelCatalogs[model]={systems:JSON.parse(JSON.stringify(systems)),parts:JSON.parse(JSON.stringify(parts))};
+ }
+}
 function saveStore(){
  const revision=++catalogRevision;
  const snapshot=buildCatalogSnapshot();
  return writeCatalogDB(snapshot).then(async()=>{
   if(initSupabase()){
-   // Serialize cloud writes so a slower earlier request cannot overwrite newer edits.
    const cloudTask=cloudSaveQueue.then(async()=>{
     try{
      const result=await pushCatalogToCloud(snapshot);
      if(result.skipped)return true;
      if(result.saved&&result.snapshot){
-      // Never replace the live in-memory catalog with an older network response.
-      // Only persist the cloud-normalized copy if no newer edit was made meanwhile.
-      if(revision===catalogRevision)await writeCatalogDB(result.snapshot);
+      if(revision===catalogRevision){
+       applyCloudSnapshotToMemory(result.snapshot);
+       await writeCatalogDB(result.snapshot);
+      }
       return true;
      }
      return false;
     }catch(e){
      console.error("Supabase save failed",e);
-     alert("تم حفظ التغييرات محلياً، لكن تعذر رفعها إلى Supabase: "+(e.message||"خطأ اتصال")+". تحقق من الاتصال وإعدادات Supabase.");
+     if(e.cloudSnapshot&&revision===catalogRevision){
+      try{applyCloudSnapshotToMemory(e.cloudSnapshot);await writeCatalogDB(e.cloudSnapshot);}
+      catch(localError){console.error("Failed to retain uploaded image URLs locally",localError);}
+     }
+     alert("تم حفظ التغييرات محلياً، لكن تعذر رفعها إلى Supabase: "+(e.message||"خطأ اتصال")+". ستبقى التغييرات محفوظة محلياً ويمكن إعادة المحاولة.");
      return false;
     }
    });
@@ -1627,17 +1660,28 @@ function moveAirCleanerToAirInletSystem(){
 }
 async function bootCatalog(){
  await loadStore();
- if(initSupabase()){
-  try{await pullCatalogFromCloud();}
-  catch(e){console.warn("Supabase catalog load failed; local catalog retained:",e);}
- }
- if(moveAirCleanerToAirInletSystem())await saveStore();
  active=systems[0]?.[0]||"";
  expandedSystemId=active;
  adminSystemId=active;
  render();
  applyLanguage();
  applyAdminLanguage();
+ const bootRevision=catalogRevision;
+ const syncCloudInBackground=()=>{
+  if(!initSupabase())return;
+  Promise.resolve().then(async()=>{
+   try{
+    await pullCatalogFromCloud(()=>catalogRevision===bootRevision);
+    if(catalogRevision===bootRevision){
+     if(moveAirCleanerToAirInletSystem())saveStore();
+     active=systems[0]?.[0]||"";expandedSystemId=active;adminSystemId=active;
+     render();applyLanguage();applyAdminLanguage();
+    }
+   }catch(e){console.warn("Supabase catalog background sync failed; local catalog retained:",e);}
+  });
+ };
+ if(initSupabase())syncCloudInBackground();
+ else window.addEventListener("load",syncCloudInBackground,{once:true});
 }
 bootCatalog();
 
