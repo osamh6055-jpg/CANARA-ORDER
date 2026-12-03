@@ -722,7 +722,21 @@ async function uploadCatalogImages(value, limiter){
  return value;
 }
 const cloudModelsLoaded={"3CX":false,"3DX":false};
+const CLOUD_CHUNK_FORMAT="kanara-chunked-v1";
 function modelCloudRowId(modelKey){return "main_"+modelKey;}
+function modelCloudMetaRowId(modelKey){return "main_"+modelKey+"_meta";}
+function cloudChunkHash(value){
+ const text=JSON.stringify(value);let hash=2166136261;
+ for(let i=0;i<text.length;i++){hash^=text.charCodeAt(i);hash=Math.imul(hash,16777619);}
+ return (hash>>>0).toString(16);
+}
+async function cloudUpsertInBatches(rows,batchSize=4){
+ for(let i=0;i<rows.length;i+=batchSize){
+  const batch=rows.slice(i,i+batchSize);
+  const {error}=await supabaseClient.from(SUPABASE_TABLE).upsert(batch,{onConflict:"id"});
+  if(error)throw error;
+ }
+}
 async function pushCatalogToCloud(snapshot, modelKey=model){
  if(!initSupabase())throw new Error("تعذر تهيئة اتصال Supabase.");
  const {data:sessionData,error:sessionError}=await supabaseClient.auth.getSession();
@@ -734,75 +748,136 @@ async function pushCatalogToCloud(snapshot, modelKey=model){
  const cloudModel=JSON.parse(JSON.stringify(source));
  try{await uploadCatalogImages(cloudModel);}
  catch(error){error.cloudModel=cloudModel;throw error;}
- const row={id:modelCloudRowId(modelKey),data:cloudModel,saved_at:new Date().toISOString(),updated_by:supabaseSession.user.id};
- const {error}=await supabaseClient.from(SUPABASE_TABLE).upsert(row,{onConflict:"id"});
- if(error){error.cloudModel=cloudModel;throw error;}
+ const metaId=modelCloudMetaRowId(modelKey);
+ const oldMetaResult=await supabaseClient.from(SUPABASE_TABLE).select("data").eq("id",metaId).maybeSingle();
+ if(oldMetaResult.error)throw oldMetaResult.error;
+ const oldMeta=oldMetaResult.data?.data;
+ const oldIds=Array.isArray(oldMeta?.chunkIds)?oldMeta.chunkIds:[];
+ const oldHashes=oldMeta?.chunkHashes||{};
+ const chunkRows=[],chunkIds=[],chunkHashes={};
+ const groups=Array.isArray(cloudModel.systems)?cloudModel.systems:[];
+ for(let groupIndex=0;groupIndex<groups.length;groupIndex++){
+  const systemId=groups[groupIndex]?.[0];
+  if(systemId==null)continue;
+  const items=Array.isArray(cloudModel.parts?.[systemId])?cloudModel.parts[systemId]:[];
+  for(let componentIndex=0;componentIndex<items.length;componentIndex++){
+   const component=items[componentIndex];
+   const id=metaId+"_g"+groupIndex+"_p"+componentIndex;
+   const data={systemId:String(systemId),groupIndex,componentIndex,component};
+   const hash=cloudChunkHash(data);
+   chunkIds.push(id);chunkHashes[id]=hash;
+   if(oldHashes[id]!==hash){
+    chunkRows.push({id,data,saved_at:new Date().toISOString(),updated_by:supabaseSession.user.id});
+   }
+  }
+ }
+ try{
+  // Write changed components in small batches. Publish the new manifest only after all chunks succeed.
+  await cloudUpsertInBatches(chunkRows,4);
+  const meta={
+   id:metaId,
+   data:{format:CLOUD_CHUNK_FORMAT,systems:groups,chunkIds,chunkHashes},
+   saved_at:new Date().toISOString(),
+   updated_by:supabaseSession.user.id
+  };
+  const {error:metaError}=await supabaseClient.from(SUPABASE_TABLE).upsert(meta,{onConflict:"id"});
+  if(metaError)throw metaError;
+  // Remove obsolete component rows only after the new manifest is safely published.
+  const currentSet=new Set(chunkIds);
+  const staleIds=oldIds.filter(id=>!currentSet.has(id));
+  for(let i=0;i<staleIds.length;i+=50){
+   const {error}=await supabaseClient.from(SUPABASE_TABLE).delete().in("id",staleIds.slice(i,i+50));
+   if(error)console.warn("Old catalog chunks could not be cleaned up:",error);
+  }
+ }catch(error){error.cloudModel=cloudModel;throw error;}
  cloudModelsLoaded[modelKey]=true;
  return {saved:true,modelKey,modelData:cloudModel};
+}
+async function pullChunkedCatalog(meta,modelKey){
+ const ids=Array.isArray(meta?.chunkIds)?meta.chunkIds:[];
+ const rows=[];
+ for(let i=0;i<ids.length;i+=10){
+  const batch=ids.slice(i,i+10);
+  const {data,error}=await supabaseClient.from(SUPABASE_TABLE).select("id,data").in("id",batch);
+  if(error)throw error;
+  if(data)rows.push(...data);
+ }
+ const groups=Array.isArray(meta.systems)?meta.systems:[];
+ const rebuiltParts={};
+ groups.forEach(group=>{if(group?.[0]!=null)rebuiltParts[group[0]]=[];});
+ for(const row of rows){
+  const item=row.data;
+  if(!item||item.systemId==null||!Number.isInteger(item.componentIndex))continue;
+  if(!Array.isArray(rebuiltParts[item.systemId]))rebuiltParts[item.systemId]=[];
+  rebuiltParts[item.systemId][item.componentIndex]=item.component;
+ }
+ return normalizeData({systems:groups,parts:rebuiltParts});
 }
 async function pullCatalogFromCloud(shouldApply=()=>true, modelKey=model){
  if(!initSupabase())return false;
  const {data:sessionData,error:sessionError}=await supabaseClient.auth.getSession();
  if(sessionError)throw sessionError;
  supabaseSession=sessionData?.session||null;
- // Prefer the model-specific row to avoid downloading both catalogs on every startup.
- const splitResult=await supabaseClient.from(SUPABASE_TABLE).select("data,saved_at").eq("id",modelCloudRowId(modelKey)).maybeSingle();
- if(splitResult.error)throw splitResult.error;
- if(splitResult.data?.data){
-  if(!shouldApply())return true;
-  const localStored=await readCatalogDB();
-  if(localStored?.models?.[modelKey]&&Date.parse(localStored.savedAt||0)>Date.parse(splitResult.data.saved_at||0)){
-   modelCatalogs[modelKey]=normalizeData(localStored.models[modelKey]);
+ const localStored=await readCatalogDB();
+ const localModel=localStored?.models?.[modelKey];
+ const metaResult=await supabaseClient.from(SUPABASE_TABLE).select("data,saved_at").eq("id",modelCloudMetaRowId(modelKey)).maybeSingle();
+ if(metaResult.error)throw metaResult.error;
+ if(metaResult.data?.data?.format===CLOUD_CHUNK_FORMAT){
+  const cloudSaved=Date.parse(metaResult.data.saved_at||0)||0;
+  const localSaved=Date.parse(localStored?.savedAt||0)||0;
+  if(localModel&&localSaved>cloudSaved){
+   modelCatalogs[modelKey]=normalizeData(localModel);
    if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
    pushCatalogToCloud(localStored,modelKey).catch(error=>console.warn("Local newer catalog retained; cloud retry deferred:",error));
    return true;
   }
-  modelCatalogs[modelKey]=normalizeData(splitResult.data.data);
-  cloudModelsLoaded[modelKey]=true;
-  if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+  if(!shouldApply())return true;
+  const cloudModel=await pullChunkedCatalog(metaResult.data.data,modelKey);
+  modelCatalogs[modelKey]=cloudModel;cloudModelsLoaded[modelKey]=true;
+  if(modelKey===model){systems=cloudModel.systems;parts=cloudModel.parts;}
   await writeCatalogDB(buildCatalogSnapshot());
   render();
   return true;
  }
- // Backward-compatible migration from the previous single main row; retain it as a backup.
- const legacyResult=await supabaseClient.from(SUPABASE_TABLE).select("data,saved_at").eq("id","main").maybeSingle();
+ // Compatibility migration: check legacy timestamps first, and download the large legacy row only if it is newer.
+ let legacyId=modelCloudRowId(modelKey);
+ let legacyStampResult=await supabaseClient.from(SUPABASE_TABLE).select("saved_at").eq("id",legacyId).maybeSingle();
+ if(legacyStampResult.error)throw legacyStampResult.error;
+ let legacySaved=legacyStampResult.data?.saved_at||null;
+ if(!legacyStampResult.data){
+  legacyId="main";
+  legacyStampResult=await supabaseClient.from(SUPABASE_TABLE).select("saved_at").eq("id",legacyId).maybeSingle();
+  if(legacyStampResult.error)throw legacyStampResult.error;
+  legacySaved=legacyStampResult.data?.saved_at||null;
+ }
+ const localSaved=Date.parse(localStored?.savedAt||0)||0;
+ const legacyTime=Date.parse(legacySaved||0)||0;
+ if(localModel&&(!legacySaved||localSaved>=legacyTime)){
+  modelCatalogs[modelKey]=normalizeData(localModel);
+  if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+  await pushCatalogToCloud(localStored,modelKey);
+  return true;
+ }
+ if(!legacySaved)return !!localModel;
+ const legacyResult=await supabaseClient.from(SUPABASE_TABLE).select("data,saved_at").eq("id",legacyId).maybeSingle();
  if(legacyResult.error)throw legacyResult.error;
  const payload=legacyResult.data?.data;
- if(!payload)return false;
- const localStored=await readCatalogDB();
- if(localStored?.models&&Date.parse(localStored.savedAt||0)>Date.parse(legacyResult.data.saved_at||0)){
-  for(const key of ["3CX","3DX"]){
-   if(localStored.models[key]&&!cloudModelsLoaded[key]){
-    modelCatalogs[key]=normalizeData(localStored.models[key]);
-    pushCatalogToCloud(localStored,key).catch(error=>console.warn("Local catalog migration deferred:",key,error));
-   }
-  }
-  if(modelCatalogs[modelKey]&&modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
-  return !!modelCatalogs[modelKey];
- }
- if(payload.models&&payload.models[modelKey]){
-  for(const key of ["3CX","3DX"]){
-   if(payload.models[key]&&!cloudModelsLoaded[key])modelCatalogs[key]=normalizeData(payload.models[key]);
-  }
- }else if(Array.isArray(payload.systems)&&payload.parts&&!cloudModelsLoaded[modelKey]){
-  modelCatalogs[modelKey]=normalizeData(payload);
- }
+ if(!payload)return !!localModel;
+ let selected=null;
+ if(payload.models&&payload.models[modelKey])selected=payload.models[modelKey];
+ else if(Array.isArray(payload.systems)&&payload.parts)selected=payload;
+ if(!selected)return !!localModel;
+ const cloudModel=normalizeData(selected);
  if(!shouldApply())return true;
- if(modelCatalogs[modelKey]){
-  if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
-  await writeCatalogDB(buildCatalogSnapshot());
-  render();
- }
- // Migrate the legacy payload in the background into smaller per-model rows.
- if(payload.models){
-  for(const key of ["3CX","3DX"]){
-   if(payload.models[key]&&!cloudModelsLoaded[key])pushCatalogToCloud({models:payload.models},key).catch(error=>console.warn("Catalog model migration deferred:",key,error));
-  }
- }else if(payload.systems&&payload.parts&&!cloudModelsLoaded[modelKey]){
-  pushCatalogToCloud(payload,modelKey).catch(error=>console.warn("Catalog model migration deferred:",modelKey,error));
- }
- return !!modelCatalogs[modelKey];
+ modelCatalogs[modelKey]=cloudModel;
+ if(modelKey===model){systems=cloudModel.systems;parts=cloudModel.parts;}
+ await writeCatalogDB(buildCatalogSnapshot());
+ // Convert the old single-row catalog to component rows without deleting the original backup.
+ await pushCatalogToCloud(cloudModel,modelKey);
+ render();
+ return true;
 }
+
 function openAdminAfterAuth(){
  adminSystemId=active||systems[0]?.[0]||"";
  const el=document.getElementById("adminOverlay");
