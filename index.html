@@ -250,6 +250,8 @@ header.kanara-header nav .admin-entry{color:var(--yellow);border:1px solid #8a6b
 .sidebar .system-submenu-heading{font-size:11px;font-weight:800;color:var(--yellow);padding:4px 7px 7px;border-bottom:1px solid #43576b;margin-bottom:2px}
 .sidebar .system-component-link{display:flex;align-items:center;gap:8px;width:100%;text-align:right;background:#1d2b39;color:#eaf0f5;border:1px solid #40566a;border-radius:7px;padding:8px 9px;font:600 12px Tajawal;cursor:pointer;transition:.15s}
 .sidebar .system-component-link:hover{border-color:var(--yellow);background:#2a3b4b}
+.sidebar .system-component-link.active{border-color:var(--yellow);background:#3a3320;color:#fff;box-shadow:inset 3px 0 0 var(--yellow)}
+.sidebar .system-component-link.active .sub-index,.sidebar .system-component-link.active .sub-arrow{color:var(--yellow)}
 .sidebar .system-component-link .sub-index{font-size:10px;color:var(--yellow);min-width:21px}
 .sidebar .system-component-link .sub-arrow{margin-inline-start:auto;color:#9db0c2}
 .sidebar .system-component-empty{color:#9aabba;font-size:11px;padding:8px;text-align:center}
@@ -931,7 +933,7 @@ function buildCatalogSnapshot(){
 function activateModelCatalog(m){
  const d=modelCatalogs[m]||normalizeData(m==="3CX"?{systems:defaultSystems,parts:defaultParts}:makeEmpty3DXCatalog());
  modelCatalogs[m]=d;systems=JSON.parse(JSON.stringify(d.systems));parts=JSON.parse(JSON.stringify(d.parts));
- active=systems[0]?.[0]||"";expandedSystemId=active;adminSystemId=active;currentView="home";currentComponentIndex=-1;currentSubpartIndex=-1;
+ active=systems[0]?.[0]||"";expandedSystemId="";adminSystemId=active;currentView="home";currentComponentIndex=-1;currentSubpartIndex=-1;
 }
 function applyCloudSnapshotToMemory(snapshot){
  if(!snapshot?.models)return;
@@ -1107,7 +1109,7 @@ function render(){
     </button>
     <div class="system-submenu ${expanded?"open":""}">
      <div class="system-submenu-heading">${appLanguage==="en"?"System Components & Sections":"مكونات وأقسام النظام"}</div>
-     ${items.length?items.map((item,index)=>`<button class="system-component-link" onclick="openComponent('${g[0]}',${index})"><span class="sub-index">${String(index+1).padStart(2,"0")}</span><span>${esc(displayName(item.name,item.nameEn))}</span><span class="sub-arrow">‹</span></button>`).join(""):`<div class="system-component-empty">${appLanguage==="en"?"No components added yet":"لا توجد مكونات مضافة حالياً"}</div>`}
+     ${items.length?items.map((item,index)=>{const selectedComponent=currentView==="component"&&g[0]===active&&index===currentComponentIndex;return `<button type="button" class="system-component-link ${selectedComponent?"active":""}" ${selectedComponent?'aria-current="page"':""} onclick="openComponent('${g[0]}',${index})"><span class="sub-index">${String(index+1).padStart(2,"0")}</span><span>${esc(displayName(item.name,item.nameEn))}</span><span class="sub-arrow">‹</span></button>`;}).join(""):`<div class="system-component-empty">${appLanguage==="en"?"No components added yet":"لا توجد مكونات مضافة حالياً"}</div>`}
     </div>
    </div>`;
   }).join("");
@@ -1800,7 +1802,7 @@ function moveAirCleanerToAirInletSystem(){
 async function bootCatalog(){
  await loadStore();
  active=systems[0]?.[0]||"";
- expandedSystemId=active;
+ expandedSystemId="";
  adminSystemId=active;
  render();
  applyLanguage();
@@ -1812,7 +1814,7 @@ async function bootCatalog(){
     await pullCatalogFromCloud(()=>catalogRevision===bootRevision);
     if(catalogRevision===bootRevision){
      if(moveAirCleanerToAirInletSystem())saveStore();
-     active=systems[0]?.[0]||"";expandedSystemId=active;adminSystemId=active;
+     active=systems[0]?.[0]||"";expandedSystemId="";adminSystemId=active;
      render();applyLanguage();
     }
    }catch(e){console.warn("Supabase catalog background sync failed; local catalog retained:",e);}
@@ -1884,4 +1886,14 @@ main{grid-template-columns:230px minmax(0,1fr) 410px!important;}
 @media(max-width:700px){main{display:flex;flex-direction:column;min-height:0;height:auto;}main>.center{height:65vh;min-height:460px;}main>.right{order:3;}main>.sidebar{order:2;}}
 </style>
 
+
+<style id="kanara-english-header-and-home-state-fix">
+/* Keep the language and Control Panel controls grouped at the far right in English. */
+html[dir="ltr"] header.kanara-header{direction:ltr;justify-content:space-between;}
+html[dir="ltr"] header.kanara-header nav{margin-left:auto;margin-right:0;flex:0 0 auto;display:flex;justify-content:flex-end;align-items:center;gap:8px;}
+html[dir="ltr"] header.kanara-header .catalog-search{margin-left:auto;margin-right:18px;}
+html[dir="ltr"] header.kanara-header nav #languageToggle{order:2;}
+html[dir="ltr"] header.kanara-header nav .admin-entry{order:1;}
+@media(max-width:900px){html[dir="ltr"] header.kanara-header nav{margin-left:auto;margin-right:0;}html[dir="ltr"] header.kanara-header .catalog-search{margin:0;}}
+</style>
 </body></html>
