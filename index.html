@@ -721,45 +721,87 @@ async function uploadCatalogImages(value, limiter){
  }
  return value;
 }
-async function pushCatalogToCloud(snapshot){
+const cloudModelsLoaded={"3CX":false,"3DX":false};
+function modelCloudRowId(modelKey){return "main_"+modelKey;}
+async function pushCatalogToCloud(snapshot, modelKey=model){
  if(!initSupabase())throw new Error("تعذر تهيئة اتصال Supabase.");
  const {data:sessionData,error:sessionError}=await supabaseClient.auth.getSession();
  if(sessionError)throw sessionError;
  supabaseSession=sessionData.session||null;
  if(!supabaseSession)return {skipped:true};
- const cloudSnapshot=JSON.parse(JSON.stringify(snapshot));
- try{
-  await uploadCatalogImages(cloudSnapshot);
- }catch(error){error.cloudSnapshot=cloudSnapshot;throw error;}
- const row={id:"main",data:cloudSnapshot,saved_at:new Date().toISOString(),updated_by:supabaseSession.user.id};
+ const source=(snapshot&&snapshot.models)?snapshot.models[modelKey]:snapshot;
+ if(!source)throw new Error("لا توجد بيانات للموديل "+modelKey);
+ const cloudModel=JSON.parse(JSON.stringify(source));
+ try{await uploadCatalogImages(cloudModel);}
+ catch(error){error.cloudModel=cloudModel;throw error;}
+ const row={id:modelCloudRowId(modelKey),data:cloudModel,saved_at:new Date().toISOString(),updated_by:supabaseSession.user.id};
  const {error}=await supabaseClient.from(SUPABASE_TABLE).upsert(row,{onConflict:"id"});
- if(error){error.cloudSnapshot=cloudSnapshot;throw error;}
- return {saved:true,snapshot:cloudSnapshot};
+ if(error){error.cloudModel=cloudModel;throw error;}
+ cloudModelsLoaded[modelKey]=true;
+ return {saved:true,modelKey,modelData:cloudModel};
 }
-async function pullCatalogFromCloud(shouldApply=()=>true){
+async function pullCatalogFromCloud(shouldApply=()=>true, modelKey=model){
  if(!initSupabase())return false;
  const {data:sessionData,error:sessionError}=await supabaseClient.auth.getSession();
  if(sessionError)throw sessionError;
  supabaseSession=sessionData?.session||null;
- const {data,error}=await supabaseClient.from(SUPABASE_TABLE).select("data").eq("id","main").maybeSingle();
- if(error)throw error;
- if(data?.data){
+ // Prefer the model-specific row to avoid downloading both catalogs on every startup.
+ const splitResult=await supabaseClient.from(SUPABASE_TABLE).select("data,saved_at").eq("id",modelCloudRowId(modelKey)).maybeSingle();
+ if(splitResult.error)throw splitResult.error;
+ if(splitResult.data?.data){
   if(!shouldApply())return true;
-  const payload=data.data;
-  if(payload.models && payload.models["3CX"]){
-   modelCatalogs["3CX"]=normalizeData(payload.models["3CX"]);
-   modelCatalogs["3DX"]=normalizeData(payload.models["3DX"]||makeEmpty3DXCatalog());
-  }else if(Array.isArray(payload.systems)&&payload.parts){
-   // Legacy catalog: preserve all existing records as 3CX and initialize an independent 3DX catalog.
-   modelCatalogs["3CX"]=normalizeData(payload);
-   modelCatalogs["3DX"]=modelCatalogs["3DX"]||normalizeData(makeEmpty3DXCatalog());
+  const localStored=await readCatalogDB();
+  if(localStored?.models?.[modelKey]&&Date.parse(localStored.savedAt||0)>Date.parse(splitResult.data.saved_at||0)){
+   modelCatalogs[modelKey]=normalizeData(localStored.models[modelKey]);
+   if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+   pushCatalogToCloud(localStored,modelKey).catch(error=>console.warn("Local newer catalog retained; cloud retry deferred:",error));
+   return true;
   }
-  if(modelCatalogs[model]){systems=modelCatalogs[model].systems;parts=modelCatalogs[model].parts;}
+  modelCatalogs[modelKey]=normalizeData(splitResult.data.data);
+  cloudModelsLoaded[modelKey]=true;
+  if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
   await writeCatalogDB(buildCatalogSnapshot());
   render();
   return true;
  }
- return false;
+ // Backward-compatible migration from the previous single main row; retain it as a backup.
+ const legacyResult=await supabaseClient.from(SUPABASE_TABLE).select("data,saved_at").eq("id","main").maybeSingle();
+ if(legacyResult.error)throw legacyResult.error;
+ const payload=legacyResult.data?.data;
+ if(!payload)return false;
+ const localStored=await readCatalogDB();
+ if(localStored?.models&&Date.parse(localStored.savedAt||0)>Date.parse(legacyResult.data.saved_at||0)){
+  for(const key of ["3CX","3DX"]){
+   if(localStored.models[key]&&!cloudModelsLoaded[key]){
+    modelCatalogs[key]=normalizeData(localStored.models[key]);
+    pushCatalogToCloud(localStored,key).catch(error=>console.warn("Local catalog migration deferred:",key,error));
+   }
+  }
+  if(modelCatalogs[modelKey]&&modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+  return !!modelCatalogs[modelKey];
+ }
+ if(payload.models&&payload.models[modelKey]){
+  for(const key of ["3CX","3DX"]){
+   if(payload.models[key]&&!cloudModelsLoaded[key])modelCatalogs[key]=normalizeData(payload.models[key]);
+  }
+ }else if(Array.isArray(payload.systems)&&payload.parts&&!cloudModelsLoaded[modelKey]){
+  modelCatalogs[modelKey]=normalizeData(payload);
+ }
+ if(!shouldApply())return true;
+ if(modelCatalogs[modelKey]){
+  if(modelKey===model){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+  await writeCatalogDB(buildCatalogSnapshot());
+  render();
+ }
+ // Migrate the legacy payload in the background into smaller per-model rows.
+ if(payload.models){
+  for(const key of ["3CX","3DX"]){
+   if(payload.models[key]&&!cloudModelsLoaded[key])pushCatalogToCloud({models:payload.models},key).catch(error=>console.warn("Catalog model migration deferred:",key,error));
+  }
+ }else if(payload.systems&&payload.parts&&!cloudModelsLoaded[modelKey]){
+  pushCatalogToCloud(payload,modelKey).catch(error=>console.warn("Catalog model migration deferred:",modelKey,error));
+ }
+ return !!modelCatalogs[modelKey];
 }
 function openAdminAfterAuth(){
  adminSystemId=active||systems[0]?.[0]||"";
@@ -830,28 +872,33 @@ function applyCloudSnapshotToMemory(snapshot){
 }
 function saveStore(){
  const revision=++catalogRevision;
+ const modelKey=model;
  const snapshot=buildCatalogSnapshot();
  return writeCatalogDB(snapshot).then(async()=>{
   if(initSupabase()){
    const cloudTask=cloudSaveQueue.then(async()=>{
     try{
-     const result=await pushCatalogToCloud(snapshot);
+     const result=await pushCatalogToCloud(snapshot,modelKey);
      if(result.skipped)return true;
-     if(result.saved&&result.snapshot){
+     if(result.saved&&result.modelData){
       if(revision===catalogRevision){
-       applyCloudSnapshotToMemory(result.snapshot);
-       await writeCatalogDB(result.snapshot);
+       modelCatalogs[modelKey]={systems:result.modelData.systems,parts:result.modelData.parts};
+       if(model===modelKey){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+       await writeCatalogDB(buildCatalogSnapshot());
       }
       return true;
      }
      return false;
     }catch(e){
      console.error("Supabase save failed",e);
-     if(e.cloudSnapshot&&revision===catalogRevision){
-      try{applyCloudSnapshotToMemory(e.cloudSnapshot);await writeCatalogDB(e.cloudSnapshot);}
-      catch(localError){console.error("Failed to retain uploaded image URLs locally",localError);}
+     if(e.cloudModel&&revision===catalogRevision){
+      try{
+       modelCatalogs[modelKey]={systems:e.cloudModel.systems,parts:e.cloudModel.parts};
+       if(model===modelKey){systems=modelCatalogs[modelKey].systems;parts=modelCatalogs[modelKey].parts;}
+       await writeCatalogDB(buildCatalogSnapshot());
+      }catch(localError){console.error("Failed to retain uploaded image URLs locally",localError);}
      }
-     alert("تم حفظ التغييرات محلياً، لكن تعذر رفعها إلى Supabase: "+(e.message||"خطأ اتصال")+". ستبقى التغييرات محفوظة محلياً ويمكن إعادة المحاولة.");
+     alert("تم حفظ التغييرات محلياً، لكن تعذر رفع بيانات "+modelKey+" إلى Supabase: "+(e.message||"خطأ اتصال")+". ستبقى التغييرات محفوظة محلياً ويمكن إعادة المحاولة.");
      return false;
     }
    });
@@ -1049,10 +1096,14 @@ async function setModel(m){
   document.getElementById("tab3").classList.toggle("active",m==="3CX");
   document.getElementById("tab4").classList.toggle("active",m==="3DX");return;
  }
- // Persist the current machine's working catalog before switching datasets.
  await writeCatalogDB(buildCatalogSnapshot());
  model=m;activateModelCatalog(model);
  showHome();renderAdmin();
+ // The local catalog appears immediately; only the selected model syncs in the background.
+ if(initSupabase()&&!cloudModelsLoaded[m]){
+  const expectedModel=m;
+  pullCatalogFromCloud(()=>model===expectedModel,expectedModel).catch(error=>console.warn("Selected model cloud sync failed; local data retained:",error));
+ }
 }
 function showHome(){
  currentView="home";currentComponentIndex=-1;currentSubpartIndex=-1;
@@ -1191,7 +1242,7 @@ function renderActiveComponent(){
  topDiagramButtons().forEach(button=>button.onclick=()=>switchDiagramImage(Number(button.dataset.topDiagram)));
  modelTabs.querySelectorAll("[data-extra-diagram]").forEach(button=>button.onclick=()=>selectExtraDiagram(Number(button.dataset.extraDiagram)));
  const activeDiagramSrc=activeExtraImageIndex>=0?component.additionalImages?.[activeExtraImageIndex]:diagramImages[activeDiagramIndex];
- stage.innerHTML=activeDiagramSrc?`<img decoding="async" id="activeComponentDiagram" src="${activeDiagramSrc}" alt="${esc(displayName(component.name,component.nameEn))}">`:`<div class="diagram-placeholder">${appLanguage==="en"?"No component diagram uploaded. Add it from Control Panel.":"لم تتم إضافة صورة تفصيلية لهذا المكوّن بعد. أضفها من لوحة التحكم."}</div>`;
+ stage.innerHTML=activeDiagramSrc?`<img fetchpriority="high" decoding="async" id="activeComponentDiagram" src="${activeDiagramSrc}" alt="${esc(displayName(component.name,component.nameEn))}">`:`<div class="diagram-placeholder">${appLanguage==="en"?"No component diagram uploaded. Add it from Control Panel.":"لم تتم إضافة صورة تفصيلية لهذا المكوّن بعد. أضفها من لوحة التحكم."}</div>`;
  const zoomTools=document.createElement("div");
  zoomTools.className="diagram-zoom-tools";zoomTools.hidden=diagramToolsHidden;
  zoomTools.innerHTML=`<button type="button" aria-label="Zoom out" title="تصغير" data-zoom="out">−</button><span class="zoom-level" id="diagramZoomLevel">100%</span><button type="button" aria-label="Zoom in" title="تكبير" data-zoom="in">+</button><button type="button" class="zoom-reset" data-zoom="reset">إعادة</button><div class="diagram-pan-pad" aria-label="تحريك الصورة"><button type="button" title="تحريك لأعلى" aria-label="Up" data-pan="up">↑</button><button type="button" title="تحريك لليسار" aria-label="Left" data-pan="left">←</button><button type="button" title="تحريك لليمين" aria-label="Right" data-pan="right">→</button><button type="button" title="تحريك لأسفل" aria-label="Down" data-pan="down">↓</button></div>`;
