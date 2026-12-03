@@ -596,8 +596,8 @@ function toggleLanguage(){
  localStorage.setItem("kanara_equipment_language",appLanguage);
  applyLanguage();
  render();
- renderAdmin();
- applyAdminLanguage();
+ const adminOverlay=document.getElementById("adminOverlay");
+ if(adminOverlay?.classList.contains("open"))renderAdmin();
  if(currentView==="component"&&currentComponentIndex>=0)renderActiveComponent();
 }
 function applyLanguage(){
@@ -805,9 +805,9 @@ async function pullCatalogFromCloud(shouldApply=()=>true, modelKey=model){
 }
 function openAdminAfterAuth(){
  adminSystemId=active||systems[0]?.[0]||"";
- renderAdmin();applyAdminLanguage();
  const el=document.getElementById("adminOverlay");
  el.classList.add("open");el.setAttribute("aria-hidden","false");
+ renderAdmin();
 }
 
 const DB_NAME="kanara_equipment_catalog_db",DB_VERSION=1,DB_STORE="catalog";
@@ -1098,7 +1098,8 @@ async function setModel(m){
  }
  await writeCatalogDB(buildCatalogSnapshot());
  model=m;activateModelCatalog(model);
- showHome();renderAdmin();
+ showHome();
+ if(document.getElementById("adminOverlay")?.classList.contains("open"))renderAdmin();
  // The local catalog appears immediately; only the selected model syncs in the background.
  if(initSupabase()&&!cloudModelsLoaded[m]){
   const expectedModel=m;
@@ -1716,7 +1717,6 @@ async function bootCatalog(){
  adminSystemId=active;
  render();
  applyLanguage();
- applyAdminLanguage();
  const bootRevision=catalogRevision;
  const syncCloudInBackground=()=>{
   if(!initSupabase())return;
@@ -1726,7 +1726,7 @@ async function bootCatalog(){
     if(catalogRevision===bootRevision){
      if(moveAirCleanerToAirInletSystem())saveStore();
      active=systems[0]?.[0]||"";expandedSystemId=active;adminSystemId=active;
-     render();applyLanguage();applyAdminLanguage();
+     render();applyLanguage();
     }
    }catch(e){console.warn("Supabase catalog background sync failed; local catalog retained:",e);}
   });
