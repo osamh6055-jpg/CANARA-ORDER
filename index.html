@@ -1669,12 +1669,24 @@ function drawAdminPins(){
  const stage=document.getElementById("adminPinStage");
  const img=document.getElementById("adminPinImage");
  if(!stage||!img||!img.naturalWidth)return;
+ // Read layout geometry once. Re-reading getBoundingClientRect for every pin
+ // caused avoidable layout work on components with many marked positions.
+ const ir=img.getBoundingClientRect(),sr=stage.getBoundingClientRect();
+ if(!ir.width||!ir.height||!sr.width||!sr.height)return;
+ const nw=img.naturalWidth||ir.width,nh=img.naturalHeight||ir.height;
+ const scale=Math.min(ir.width/nw,ir.height/nh);
+ const drawnW=nw*scale,drawnH=nh*scale;
+ const offsetX=(ir.width-drawnW)/2,offsetY=(ir.height-drawnH)/2;
+ const getPosition=(x,y)=>({
+  left:((ir.left-sr.left+offsetX+(x/100)*drawnW)/sr.width)*100,
+  top:((ir.top-sr.top+offsetY+(y/100)*drawnH)/sr.height)*100
+ });
  const fragment=document.createDocumentFragment();
  const pins=currentAdminSubparts();
  pins.forEach((p,i)=>{
   const locations=Array.isArray(p.positions)&&p.positions.length?p.positions:[{x:p.x,y:p.y}];
   locations.forEach((location,locationIndex)=>{
-   const pos=imageRelativeStagePosition(img,stage,location.x,location.y);
+   const pos=getPosition(location.x,location.y);
    const pin=document.createElement("span");
    pin.className="admin-pin";
    pin.dataset.partIndex=String(i);pin.dataset.locationIndex=String(locationIndex);
@@ -1685,16 +1697,16 @@ function drawAdminPins(){
   });
  });
  stage.querySelectorAll(".admin-pin").forEach(n=>n.remove());
- stage.appendChild(fragment);
  if(adminSubpartEditIndex>=0 || document.getElementById("adminSubName")?.value.trim()){
-  const pos=imageRelativeStagePosition(img,stage,pendingPin.x,pendingPin.y);
+  const pos=getPosition(pendingPin.x,pendingPin.y);
   const preview=document.createElement("span");
   preview.className="admin-pin admin-pin-pending";
   preview.style.left=pos.left+"%";
   preview.style.top=pos.top+"%";
   preview.textContent=document.getElementById("adminSubCallout")?.value.trim()||"●";
-  stage.appendChild(preview);
+  fragment.appendChild(preview);
  }
+ stage.appendChild(fragment);
 }
 function renderAdminSubparts(){
  const list=document.getElementById("adminSubpartList");if(!list)return;
@@ -1812,6 +1824,7 @@ async function bootCatalog(){
 bootCatalog();
 
 
+let adminLanguageNodes=null;
 function applyAdminLanguage(){
  const en=appLanguage==="en";
  const labels={
@@ -1830,11 +1843,18 @@ function applyAdminLanguage(){
   "القوائم الجانبية":"Side Menus","إضافة مجموعة":"Add Group","تصدير نسخة احتياطية":"Export Backup",
   "استيراد نسخة احتياطية":"Import Backup","لوحة التحكم":"Control Panel"
  };
- document.querySelectorAll("#adminOverlay label,#adminOverlay h3,#adminOverlay h4,#adminOverlay .admin-kicker,#adminOverlay .admin-subhead strong,#adminOverlay button,#adminOverlay p").forEach(el=>{
-  if(!el.dataset.arText)el.dataset.arText=el.textContent.trim();
+ // Cache only fixed translatable controls. Dynamic component/part rows are
+ // rebuilt separately and do not need to be scanned on every language switch.
+ if(!adminLanguageNodes){
+  const selector="#adminOverlay label,#adminOverlay h3,#adminOverlay h4,#adminOverlay .admin-kicker,#adminOverlay .admin-subhead strong,#adminOverlay button,#adminOverlay p";
+  adminLanguageNodes=Array.from(document.querySelectorAll(selector)).filter(el=>Object.prototype.hasOwnProperty.call(labels,(el.dataset.arText||el.textContent.trim())));
+  adminLanguageNodes.forEach(el=>{if(!el.dataset.arText)el.dataset.arText=el.textContent.trim();});
+ }
+ for(const el of adminLanguageNodes){
+  if(!el.isConnected)continue;
   const ar=el.dataset.arText;
-  if(labels[ar])el.textContent=en?labels[ar]:ar;
- });
+  el.textContent=en?labels[ar]:ar;
+ }
 }
 </script>
 <style id="kanara-reference-layout-update">
